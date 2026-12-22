@@ -1,4 +1,4 @@
-"""On-screen "neural orb" shown while Jarvis is working."""
+"""On-screen "neural orb" shown while Silo is working."""
 
 import ctypes
 import json
@@ -304,7 +304,7 @@ class Window:
             })
         self.line_shade = [None] * len(self.lines)
         self.dot_shade = [None] * len(self.dots)
-        self.title = self.canvas.create_text(self.px(CENTRE_X), self.px(244), text="S I L 0",
+        self.title = self.canvas.create_text(self.px(CENTRE_X), self.px(244), text="S I L O",
                                              font=self.title_font)
         self.body = self.canvas.create_text(self.px(CENTRE_X), self.px(261), anchor="n",
                                             justify="center", fill=TEXT_COLOUR, font=self.text_font)
