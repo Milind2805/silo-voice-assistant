@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -29,6 +30,9 @@ WAKE_WORDS = ("silo", "sylo", "sileo")
 NOTES = Path.home() / "silo_notes.txt"
 RATE = 16000
 TEXT_MODE = "--text" in sys.argv
+BACKGROUND = "--background" in sys.argv   # started with Windows, no window
+LOG = Path.home() / "silo_log.txt"
+WAKE = re.compile(r"\W*(?:(?:hey|hi|ok|okay)\W+)?(?:" + "|".join(WAKE_WORDS) + r")\b", re.I)
 
 # other ways you might say an app's name
 ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code",
@@ -39,8 +43,7 @@ URGENT = re.compile(r"\b(urgent|asap|emergency|important|deadline|immediately|"
 SECRET = re.compile(r"\b(otp|one[- ]time|verification code|security code|passcode|pin)\b"
                     r"|\d{4,8}\b.{0,30}\b(code|sign[- ]?in|log[- ]?in)\b"
                     r"|\b(code|sign[- ]?in|log[- ]?in)\b.{0,30}\b\d{4,8}\b", re.I)
-VIP = []   # people whose messages always count as urgent, e.g. ["mom", "dad"]
-
+VIP = ["Monu Jio","Papa","Mummy"]   
 APPS = {}  # filled at start: app name -> Windows app id
 ORB = Orb(enabled=False)   # the on-screen "second brain", started in main
 
@@ -52,7 +55,8 @@ def load_apps():
     command = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
                "Get-StartApps | ConvertTo-Json")
     out = subprocess.run(["powershell", "-NoProfile", "-Command", command],
-                         capture_output=True, encoding="utf-8", check=True).stdout
+                         capture_output=True, encoding="utf-8", check=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     found = json.loads(out)
     if isinstance(found, dict):
         found = [found]
@@ -233,15 +237,16 @@ def local_model():
 
     def chat(messages, **options):
         return client.chat(model=LOCAL_MODEL, messages=messages, tools=TOOLS,
-                           think=False, keep_alive="30m",
+                           think=False, keep_alive="5m" if BACKGROUND else "30m",
                            options={"num_ctx": 4096, **options}).message
 
-    print(f"Loading {LOCAL_MODEL}, this can take a minute...")
-    try:
-        chat([system, {"role": "user", "content": "hi"}], num_predict=1)
-    except Exception as e:
-        sys.exit(f"Local model not ready: {e}\n"
-                 f"Open Ollama, then run: ollama pull {LOCAL_MODEL}")
+    if not BACKGROUND:   # in the background, load only when first needed
+        print(f"Loading {LOCAL_MODEL}, this can take a minute...")
+        try:
+            chat([system, {"role": "user", "content": "hi"}], num_predict=1)
+        except Exception as e:
+            sys.exit(f"Local model not ready: {e}\n"
+                     f"Open Ollama, then run: ollama pull {LOCAL_MODEL}")
 
     def ask(command):
         # remember only the last few exchanges, so replies stay quick
@@ -453,6 +458,29 @@ def record_phrase(np, sd, threshold, deadline=None):
                 return np.concatenate(frames)
 
 
+def screen_locked():
+    """So nobody can ask a locked laptop to read your notifications."""
+    try:
+        wts = ctypes.windll.wtsapi32
+        data, size = ctypes.c_void_p(), ctypes.c_ulong()
+        if not wts.WTSQuerySessionInformationW(None, -1, 25, ctypes.byref(data),
+                                               ctypes.byref(size)):
+            return False
+        flags = ctypes.c_long.from_address(data.value + 16).value
+        wts.WTSFreeMemory(data)
+        return flags == 0   # 0 is locked, 1 is unlocked
+    except Exception:
+        return False
+
+
+def restart_audio(sd, error):
+    """The mic can vanish for a while, for example after sleep."""
+    print("Microphone error:", error)
+    time.sleep(5)
+    sd._terminate()
+    sd._initialize()
+
+
 def voice_commands(say):
     import numpy as np
     import sounddevice as sd
@@ -466,16 +494,30 @@ def voice_commands(say):
         whisper = WhisperModel(SPEECH_MODEL, **settings)
 
     print("Stay quiet for 2 seconds, measuring room noise...")
-    noise = sd.rec(RATE * 2, samplerate=RATE, channels=1, dtype="float32")
-    sd.wait()
+    while True:
+        try:
+            noise = sd.rec(RATE * 2, samplerate=RATE, channels=1, dtype="float32")
+            sd.wait()
+            break
+        except sd.PortAudioError as e:
+            restart_audio(sd, e)
     threshold = max(0.01, float(np.sqrt(np.mean(noise ** 2))) * 3)
+    print(f"Mic threshold: {threshold:.3f}")
 
     say("Silo online.")
     awake = False
     deadline = None
     while True:
-        audio = record_phrase(np, sd, threshold, deadline if awake else None)
+        try:
+            audio = record_phrase(np, sd, threshold, deadline if awake else None)
+        except sd.PortAudioError as e:
+            restart_audio(sd, e)
+            continue
         if audio is None:   # said "Silo" but nothing after it
+            awake = False
+            ORB.hide()
+            continue
+        if screen_locked():
             awake = False
             ORB.hide()
             continue
@@ -490,18 +532,16 @@ def voice_commands(say):
             yield text
             continue
 
-        for word in WAKE_WORDS:
-            at = text.lower().find(word)
-            if at >= 0:
-                command = text[at + len(word):].lstrip(" ,.!?").strip()
-                if command:
-                    yield command
-                else:
-                    say("Yes?")
-                    ORB.show("listening", "Listening...")
-                    awake = True
-                    deadline = time.monotonic() + 8
-                break
+        found = WAKE.match(text)   # only at the start, so passing talk is ignored
+        if found:
+            command = text[found.end():].lstrip(" ,.!?").strip()
+            if command:
+                yield command
+            else:
+                say("Yes?")
+                ORB.show("listening", "Listening...")
+                awake = True
+                deadline = time.monotonic() + 8
 
 
 def typed_commands(say):
@@ -514,8 +554,24 @@ def typed_commands(say):
 
 # ---------- main ----------
 
+def only_one():
+    """Two copies would both answer. Returns a socket to hold on to, or None."""
+    lock = socket.socket()
+    try:
+        lock.bind(("127.0.0.1", 47653))
+    except OSError:
+        return None
+    return lock
+
+
 def main():
     global ORB
+    if not TEXT_MODE:
+        lock = only_one()
+        if not lock:
+            sys.exit("Silo is already running. Say 'Silo, shut down' first.")
+    if BACKGROUND:   # there is no window, so errors go to a file
+        sys.stdout = sys.stderr = LOG.open("w", encoding="utf-8", buffering=1)
     APPS.update(load_apps())
     print(f"Found {len(APPS)} apps.")
 
@@ -527,7 +583,8 @@ def main():
     ORB = Orb(enabled="--no-orb" not in sys.argv)
 
     def say(message):
-        print("Silo:", message)
+        if not BACKGROUND:   # what is said never goes into the log
+            print("Silo:", message)
         if voice:
             ORB.show("speaking", on_screen(message))
             voice.Speak(message)
@@ -540,9 +597,13 @@ def main():
     commands = typed_commands(say) if TEXT_MODE else voice_commands(say)
     try:
         for command in commands:
-            if not TEXT_MODE:
+            if not TEXT_MODE and not BACKGROUND:
                 print("You:", command)
-            if command.lower().strip(" .!") in ("exit", "quit", "shut down", "goodbye"):
+            word = command.lower().strip(" .!")
+            if word == "goodbye" and BACKGROUND:
+                say("Goodbye.")   # keeps listening for its name
+                continue
+            if word in ("exit", "quit", "shut down", "goodbye"):
                 say("Goodbye.")
                 if TEXT_MODE:
                     time.sleep(1.5)   # let the orb be seen
@@ -562,7 +623,8 @@ def main():
                 elif "503" in str(e) or "429" in str(e):
                     say("Gemini is busy or out of free requests. Try again in a minute.")
                 else:
-                    say("Something went wrong. Check the terminal.")
+                    say("Something went wrong. Check the "
+                        + ("log file." if BACKGROUND else "terminal."))
     except (KeyboardInterrupt, EOFError):
         print("\nStopped.")
     finally:

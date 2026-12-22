@@ -15,6 +15,25 @@ Say "Silo, open calculator". Add --text to type instead.
 An animated orb shows in the bottom-right corner while Silo is listening,
 thinking or speaking. Add --no-orb to turn it off.
 
+## Start with Windows
+Run this once in the project folder. Silo then starts at sign-in with no
+window and waits to hear its name.
+
+    $lnk = "$([Environment]::GetFolderPath('Startup'))\Silo.lnk"
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+    $s.TargetPath = "$PWD\.venv\Scripts\pythonw.exe"
+    $s.Arguments = "silo.py --background"
+    $s.WorkingDirectory = "$PWD"
+    $s.Save()
+    Start-Process $lnk
+
+"Silo, goodbye" leaves it listening, "Silo, shut down" stops it, and it ignores
+you while the screen is locked. Errors go to `silo_log.txt` in your user folder.
+To stop it starting with Windows:
+
+    Remove-Item "$([Environment]::GetFolderPath('Startup'))\Silo.lnk"
+
+## Gemini
 To use Gemini for this run:
 
     $env:GEMINI_API_KEY="your-key"
