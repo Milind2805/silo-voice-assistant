@@ -88,15 +88,33 @@ def press(*keys):
         user32.keybd_event(key, 0, 2, 0)
 
 
-def can_type():
+def can_type(countdown=True):
     """Never type into a terminal, where text can run as a command."""
-    if TEXT_MODE:
+    if TEXT_MODE and countdown:
         print("Click on the target window. Going in 4 seconds...")
         time.sleep(4)
     user32 = ctypes.windll.user32
     name = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(user32.GetForegroundWindow(), name, 256)
     return name.value not in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS")
+
+
+def paste(text):
+    old = pyperclip.paste()
+    pyperclip.copy(text)
+    press(0x11, 0x56)  # Ctrl+V
+    time.sleep(0.5)
+    if old:
+        pyperclip.copy(old)
+
+
+def type_in_app(text, app):
+    launch(app)
+    time.sleep(3)  # let it come to the front
+    if not can_type(countdown=False):
+        return f"I opened {app} but it isn't in front. Click on it and try again."
+    paste(text)
+    return f"Typed in {app}."
 
 
 def send():
@@ -122,12 +140,7 @@ def type_text(text: str) -> str:
     """Put text where the cursor is. It does not press Enter."""
     if not can_type():
         return "I don't type into terminals. Click on another window first."
-    old = pyperclip.paste()
-    pyperclip.copy(text)
-    press(0x11, 0x56)  # Ctrl+V
-    time.sleep(0.5)
-    if old:
-        pyperclip.copy(old)
+    paste(text)
     return "Typed."
 
 
@@ -333,7 +346,27 @@ def local_command(command):
     low = command.lower().strip(" .!?")
     typed = re.match(r"\W*(?:please )?(?:type|dictate)\b[\s,:]*(.+)", command, re.I | re.S)
     if typed:
-        return type_text(typed.group(1))
+        text = typed.group(1)
+        # "type milk and eggs in notepad": open notepad, type only "milk and eggs"
+        where = re.match(r"(.+)\s+(?:in|into)\s+(?:the |my )?(.+?)(?: app)?[.!?]*$", text, re.I | re.S)
+        if where:
+            name = where.group(2).lower()
+            name = ALIASES.get(name, name)
+            if name in APPS:   # exact names only, so "I live in Bhopal" stays whole
+                return type_in_app(where.group(1), name)
+        return type_text(text)
+    asked = re.fullmatch(r"how much battery(?: is)?(?: left)?|(?:(?:what(?:'s| is)?|tell me|check) )?"
+                         r"(?:(?:the|my|today's) )?(battery|time|date)"
+                         r"(?: (?:level|percentage|now|today|is it(?: now)?))?", low)
+    if asked:   # no AI needed for these
+        what = asked.group(1) or "battery"
+        now = datetime.datetime.now()
+        if what == "time":
+            return now.strftime("It's %I:%M %p.")
+        if what == "date":
+            return now.strftime("Today is %A, %d %B %Y.")
+        battery = psutil.sensors_battery()
+        return f"Battery {battery.percent:.0f}%." if battery else "I can't read the battery."
     wanted = re.match(r"(?:please )?(?:open|launch) (?:the )?(.+?)(?: app)?$", low)
     if wanted:
         app = find_app(wanted.group(1))
