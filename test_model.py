@@ -5,7 +5,7 @@ import time
 
 from ollama import Client
 
-import jarvis
+import silo
 
 # command, the tool it should pick (None = just answer)
 TESTS = [
@@ -31,17 +31,17 @@ ANSWERS = {"what is a pointer": "address",
            "what is 12 times 15": "180",
            "who wrote the Ramayana": "valmiki"}
 
-client = Client(host=jarvis.OLLAMA)
+client = Client(host=silo.OLLAMA)
 
 
 def ask(command):
-    return client.chat(model=jarvis.LOCAL_MODEL, tools=jarvis.TOOLS, think=False,
+    return client.chat(model=silo.LOCAL_MODEL, tools=silo.TOOLS, think=False,
                        keep_alive="30m", options={"num_ctx": 4096},
-                       messages=[{"role": "system", "content": jarvis.SYSTEM},
+                       messages=[{"role": "system", "content": silo.SYSTEM},
                                  {"role": "user", "content": command}]).message
 
 
-print(f"Loading {jarvis.LOCAL_MODEL}...")
+print(f"Loading {silo.LOCAL_MODEL}...")
 ask("hi")
 
 passed, times = 0, []

@@ -1,8 +1,5 @@
-"""On-screen "neural orb" shown while Jarvis is working.
+"""On-screen "neural orb" shown while Jarvis is working."""
 
-The window runs in a child process, so it keeps moving while Jarvis is busy.
-Try it with:  python orb.py --demo
-"""
 import ctypes
 import json
 import math
@@ -20,7 +17,7 @@ WINDOWS = sys.platform == "win32"
 
 
 class Orb:
-    """What Jarvis talks to. No method here raises or waits for the window."""
+    """What Silo talks to. No method here raises or waits for the window."""
 
     def __init__(self, enabled=True):
         self.process = None
@@ -307,7 +304,7 @@ class Window:
             })
         self.line_shade = [None] * len(self.lines)
         self.dot_shade = [None] * len(self.dots)
-        self.title = self.canvas.create_text(self.px(CENTRE_X), self.px(244), text="J A R V I S",
+        self.title = self.canvas.create_text(self.px(CENTRE_X), self.px(244), text="S I L 0",
                                              font=self.title_font)
         self.body = self.canvas.create_text(self.px(CENTRE_X), self.px(261), anchor="n",
                                             justify="center", fill=TEXT_COLOUR, font=self.text_font)
@@ -399,7 +396,7 @@ class Window:
         try:
             while not self.inbox.empty():
                 message = self.inbox.get()
-                if message is None:         # Jarvis closed the pipe
+                if message is None:         
                     self.root.destroy()
                     return
                 self.apply(message)

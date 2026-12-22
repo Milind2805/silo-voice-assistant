@@ -1,4 +1,4 @@
-# Jarvis
+# Silo
 A voice assistant for Windows. Speech is transcribed on the laptop and a local
 model (through Ollama) handles requests that need AI. Gemini is optional.
 
@@ -24,12 +24,14 @@ To use Gemini for this run:
 `python test_model.py` sends 15 sample commands to the model without running
 them. With qwen3.5:4b on an Intel i7-1250U with 16 GB RAM and no GPU:
 
-- Expected tool picked, or no tool when none was needed: 15 of 15
-- Factual answers right: 2 of 3 (it said 12 times 15 is 720)
-- Median time per command: 16.8 s
+| Run | Passed | Median time | What it got wrong |
+|-----|--------|-------------|-------------------|
+| 1 | 14 of 15 | 16.8 s | said 12 times 15 is 720 |
+| 2 | 14 of 15 | 15.3 s | read the notes when asked to remember something |
 
-It is a small set, so treat it as a smoke test. Because of the wrong answer,
-simple two-number sums are now done without the model.
+Answers vary between runs, and 15 commands is only a smoke test. Because of
+these misses, two-number sums and "remember that ..." are now handled without
+the model.
 
 The first run downloads the speech model, so it needs internet once.
 Web searches and websites still need internet.

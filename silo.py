@@ -20,13 +20,13 @@ import pyperclip
 
 from orb import Orb
 
-USE_GEMINI = "--gemini" in sys.argv   # otherwise everything stays on this laptop
-MODEL = os.getenv("JARVIS_MODEL", "gemini-3.5-flash-lite")
-LOCAL_MODEL = os.getenv("JARVIS_LOCAL_MODEL", "qwen3.5:4b")
-OLLAMA = "http://127.0.0.1:11434"    # this laptop only
-SPEECH_MODEL = os.getenv("JARVIS_WHISPER", "base.en")   # "small.en" hears better, but slower
-WAKE_WORDS = ("jarvis", "jervis")
-NOTES = Path.home() / "jarvis_notes.txt"
+USE_GEMINI = "--gemini" in sys.argv         
+MODEL = os.getenv("SILO_MODEL", "gemini-3.5-flash-lite")
+LOCAL_MODEL = os.getenv("SILO_LOCAL_MODEL", "qwen3.5:4b")
+OLLAMA = "http://127.0.0.1:11434"    
+SPEECH_MODEL = os.getenv("SILO_WHISPER", "base.en")  
+WAKE_WORDS = ("silo", "sylo", "sileo")   
+NOTES = Path.home() / "silo_notes.txt"
 RATE = 16000
 TEXT_MODE = "--text" in sys.argv
 
@@ -198,7 +198,7 @@ def read_notes() -> str:
 TOOLS = [open_app, type_text, search_web, open_website, get_status,
          media_control, add_note, read_notes]
 
-SYSTEM = ("You are Jarvis, a voice assistant on a Windows laptop. Reply in one or "
+SYSTEM = ("You are Silo, a voice assistant on a Windows laptop. Reply in one or "
           "two short sentences of plain text, with no markdown. Use the tools to "
           "act. When asked to write something, such as a prompt or an email, write "
           "it well and put it in with type_text. You cannot press Enter: the user "
@@ -226,7 +226,7 @@ def local_model():
     """Load the model in Ollama and return a function that answers one command."""
     from ollama import Client
     if "cloud" in LOCAL_MODEL:
-        sys.exit("Cloud models are not local. Pick another JARVIS_LOCAL_MODEL.")
+        sys.exit("Cloud models are not local. Pick another SILO_LOCAL_MODEL.")
     client = Client(host=OLLAMA)
     system = {"role": "system", "content": SYSTEM}
     history = []
@@ -342,7 +342,7 @@ def tell_notifications(urgent_only):
 
 
 def do_sum(command):
-    """Two-number sums, which small models often get wrong. None if not one."""
+    
     number = r"(-?\d+(?:\.\d+)?)"
     found = re.fullmatch(
         r"(?:(?:what(?:'s| is)|calculate) )?" + number +
@@ -373,7 +373,7 @@ def local_command(command):
     typed = re.match(r"\W*(?:please )?(?:type|dictate)\b[\s,:]*(.+)", command, re.I | re.S)
     if typed:
         text = typed.group(1)
-        # "type milk and eggs in notepad": open notepad, type only "milk and eggs"
+        
         where = re.match(r"(.+)\s+(?:in|into)\s+(?:the |my )?(.+?)(?: app)?[.!?]*$", text, re.I | re.S)
         if where:
             name = where.group(2).lower()
@@ -381,13 +381,17 @@ def local_command(command):
             if name in APPS:   # exact names only, so "I live in Bhopal" stays whole
                 return type_in_app(where.group(1), name)
         return type_text(text)
+    note = re.match(r"\W*(?:please )?(?:remember (?:that|to)|note that|make a note(?: that| to| of)?)"
+                    r"\b[\s,:]*(.+)", command, re.I | re.S)
+    if note:   
+        return add_note(note.group(1).rstrip(" ."))
     total = do_sum(command)
     if total:
         return total
     asked = re.fullmatch(r"how much battery(?: is)?(?: left)?|(?:(?:what(?:'s| is)?|tell me|check) )?"
                          r"(?:(?:the|my|today's) )?(battery|time|date)"
                          r"(?: (?:level|percentage|now|today|is it(?: now)?))?", low)
-    if asked:   # no AI needed for these
+    if asked:   
         what = asked.group(1) or "battery"
         now = datetime.datetime.now()
         if what == "time":
@@ -466,17 +470,17 @@ def voice_commands(say):
     sd.wait()
     threshold = max(0.01, float(np.sqrt(np.mean(noise ** 2))) * 3)
 
-    say("Jarvis online.")
+    say("Silo online.")
     awake = False
     deadline = None
     while True:
         audio = record_phrase(np, sd, threshold, deadline if awake else None)
-        if audio is None:   # said "Jarvis" but nothing after it
+        if audio is None:   # said "Silo" but nothing after it
             awake = False
             ORB.hide()
             continue
         segments, _ = whisper.transcribe(audio, language="en", vad_filter=True,
-                                         initial_prompt="Jarvis,")
+                                         initial_prompt="Silo,")
         text = " ".join(s.text.strip() for s in segments).strip()
         if not text:
             continue
@@ -500,7 +504,8 @@ def voice_commands(say):
                 break
 
 
-def typed_commands():
+def typed_commands(say):
+    say("Silo Online and Waiting for your commands.")
     while True:
         text = input("You: ").strip()
         if text:
@@ -522,7 +527,7 @@ def main():
     ORB = Orb(enabled="--no-orb" not in sys.argv)
 
     def say(message):
-        print("Jarvis:", message)
+        print("Silo:", message)
         if voice:
             ORB.show("speaking", on_screen(message))
             voice.Speak(message)
@@ -532,7 +537,7 @@ def main():
 
     ask = gemini_model() if USE_GEMINI else local_model()
 
-    commands = typed_commands() if TEXT_MODE else voice_commands(say)
+    commands = typed_commands(say) if TEXT_MODE else voice_commands(say)
     try:
         for command in commands:
             if not TEXT_MODE:
