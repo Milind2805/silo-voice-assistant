@@ -18,6 +18,8 @@ from pathlib import Path
 import psutil
 import pyperclip
 
+from orb import Orb
+
 USE_GEMINI = "--gemini" in sys.argv   # otherwise everything stays on this laptop
 MODEL = os.getenv("JARVIS_MODEL", "gemini-3.5-flash-lite")
 LOCAL_MODEL = os.getenv("JARVIS_LOCAL_MODEL", "qwen3.5:4b")
@@ -34,10 +36,13 @@ ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code",
 
 URGENT = re.compile(r"\b(urgent|asap|emergency|important|deadline|immediately|"
                     r"interview|exam|tonight|due today|call me)\b", re.I)
-SECRET = re.compile(r"\b(otp|one[- ]time|verification code|security code|passcode)\b", re.I)
+SECRET = re.compile(r"\b(otp|one[- ]time|verification code|security code|passcode|pin)\b"
+                    r"|\d{4,8}\b.{0,30}\b(code|sign[- ]?in|log[- ]?in)\b"
+                    r"|\b(code|sign[- ]?in|log[- ]?in)\b.{0,30}\b\d{4,8}\b", re.I)
 VIP = []   # people whose messages always count as urgent, e.g. ["mom", "dad"]
 
 APPS = {}  # filled at start: app name -> Windows app id
+ORB = Orb(enabled=False)   # the on-screen "second brain", started in main
 
 
 # ---------- apps ----------
@@ -345,10 +350,24 @@ def local_command(command):
     return None
 
 
+# ---------- what the orb may show ----------
+
+def on_screen(text):
+    """Keep private text off the screen: someone may be watching."""
+    if text.startswith(("Notifications:", "Urgent:")):
+        return "Reading your notifications"
+    if text.startswith("["):
+        return "Reading your notes"
+    if re.match(r"\W*(please )?(type|dictate)\b", text, re.I):
+        return "Typing..."
+    return text
+
+
 # ---------- voice ----------
 
-def record_phrase(np, sd, threshold):
-    """Wait for speech, then record until 1.5 seconds of silence."""
+def record_phrase(np, sd, threshold, deadline=None):
+    """Wait for speech, then record until 1.5 seconds of silence.
+    Returns None if a deadline is given and nothing is said before it."""
     block = RATE // 10
     before, frames, quiet = [], [], 0
     with sd.InputStream(samplerate=RATE, channels=1, dtype="float32") as stream:
@@ -359,6 +378,8 @@ def record_phrase(np, sd, threshold):
                 before = (before + [data])[-4:]
                 if loud:
                     frames = before[:]
+                elif deadline and time.monotonic() > deadline:
+                    return None
                 continue
             frames.append(data)
             quiet = 0 if loud else quiet + 1
@@ -385,8 +406,13 @@ def voice_commands(say):
 
     say("Jarvis online.")
     awake = False
+    deadline = None
     while True:
-        audio = record_phrase(np, sd, threshold)
+        audio = record_phrase(np, sd, threshold, deadline if awake else None)
+        if audio is None:   # said "Jarvis" but nothing after it
+            awake = False
+            ORB.hide()
+            continue
         segments, _ = whisper.transcribe(audio, language="en", vad_filter=True,
                                          initial_prompt="Jarvis,")
         text = " ".join(s.text.strip() for s in segments).strip()
@@ -406,7 +432,9 @@ def voice_commands(say):
                     yield command
                 else:
                     say("Yes?")
+                    ORB.show("listening", "Listening...")
                     awake = True
+                    deadline = time.monotonic() + 8
                 break
 
 
@@ -420,6 +448,7 @@ def typed_commands():
 # ---------- main ----------
 
 def main():
+    global ORB
     APPS.update(load_apps())
     print(f"Found {len(APPS)} apps.")
 
@@ -428,10 +457,16 @@ def main():
         import win32com.client
         voice = win32com.client.Dispatch("SAPI.SpVoice")
 
+    ORB = Orb(enabled="--no-orb" not in sys.argv)
+
     def say(message):
         print("Jarvis:", message)
         if voice:
+            ORB.show("speaking", on_screen(message))
             voice.Speak(message)
+            ORB.hide()
+        else:   # typed mode: leave it up long enough to read
+            ORB.show("speaking", on_screen(message), seconds=4)
 
     ask = gemini_model() if USE_GEMINI else local_model()
 
@@ -442,7 +477,10 @@ def main():
                 print("You:", command)
             if command.lower().strip(" .!") in ("exit", "quit", "shut down", "goodbye"):
                 say("Goodbye.")
+                if TEXT_MODE:
+                    time.sleep(1.5)   # let the orb be seen
                 break
+            ORB.show("thinking", on_screen(command))
             try:
                 reply = local_command(command)
                 if reply is None:
@@ -460,6 +498,8 @@ def main():
                     say("Something went wrong. Check the terminal.")
     except (KeyboardInterrupt, EOFError):
         print("\nStopped.")
+    finally:
+        ORB.close()
 
 
 if __name__ == "__main__":

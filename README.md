@@ -12,6 +12,9 @@ Install Ollama, then:
 
 Say "Jarvis, open calculator". Add --text to type instead.
 
+An animated orb shows in the bottom-right corner while Jarvis is listening,
+thinking or speaking. Add --no-orb to turn it off.
+
 To use Gemini for this run:
 
     $env:GEMINI_API_KEY="your-key"
