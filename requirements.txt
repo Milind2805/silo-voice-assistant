@@ -1,0 +1,8 @@
+ollama
+google-genai
+faster-whisper
+sounddevice
+numpy
+pywin32
+psutil
+pyperclip

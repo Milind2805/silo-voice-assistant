@@ -1,0 +1,466 @@
+import ctypes
+import datetime
+import difflib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import webbrowser
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import psutil
+import pyperclip
+
+USE_GEMINI = "--gemini" in sys.argv   # otherwise everything stays on this laptop
+MODEL = os.getenv("JARVIS_MODEL", "gemini-3.5-flash-lite")
+LOCAL_MODEL = os.getenv("JARVIS_LOCAL_MODEL", "qwen3.5:4b")
+OLLAMA = "http://127.0.0.1:11434"    # this laptop only
+SPEECH_MODEL = os.getenv("JARVIS_WHISPER", "base.en")   # "small.en" hears better, but slower
+WAKE_WORDS = ("jarvis", "jervis")
+NOTES = Path.home() / "jarvis_notes.txt"
+RATE = 16000
+TEXT_MODE = "--text" in sys.argv
+
+# other ways you might say an app's name
+ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code",
+           "chrome": "google chrome", "explorer": "file explorer"}
+
+URGENT = re.compile(r"\b(urgent|asap|emergency|important|deadline|immediately|"
+                    r"interview|exam|tonight|due today|call me)\b", re.I)
+SECRET = re.compile(r"\b(otp|one[- ]time|verification code|security code|passcode)\b", re.I)
+VIP = []   # people whose messages always count as urgent, e.g. ["mom", "dad"]
+
+APPS = {}  # filled at start: app name -> Windows app id
+
+
+# ---------- apps ----------
+
+def load_apps():
+    """Every app in the Start menu."""
+    command = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+               "Get-StartApps | ConvertTo-Json")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", command],
+                         capture_output=True, encoding="utf-8", check=True).stdout
+    found = json.loads(out)
+    if isinstance(found, dict):
+        found = [found]
+    return {a["Name"].lower(): a["AppID"] for a in found
+            if "uninstall" not in a["Name"].lower()}
+
+
+def find_app(name):
+    name = name.lower().strip()
+    name = ALIASES.get(name, name)
+    if not name:
+        return None
+    if name in APPS:
+        return name
+    partial = [a for a in APPS if re.search(rf"\b{re.escape(name)}\b", a)]
+    if partial:
+        return min(partial, key=len)
+    close = difflib.get_close_matches(name, APPS, n=1, cutoff=0.7)
+    return close[0] if close else None
+
+
+def launch(app):
+    subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + APPS[app]])
+
+
+# ---------- keyboard ----------
+
+def press(*keys):
+    user32 = ctypes.windll.user32
+    for key in keys:
+        user32.keybd_event(key, 0, 0, 0)
+    for key in reversed(keys):
+        user32.keybd_event(key, 0, 2, 0)
+
+
+def can_type():
+    """Never type into a terminal, where text can run as a command."""
+    if TEXT_MODE:
+        print("Click on the target window. Going in 4 seconds...")
+        time.sleep(4)
+    user32 = ctypes.windll.user32
+    name = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(user32.GetForegroundWindow(), name, 256)
+    return name.value not in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS")
+
+
+def send():
+    if not can_type():
+        return "I won't press Enter in a terminal."
+    press(0x0D)
+    return "Sent."
+
+
+# ---------- tools: the AI can only do what is listed here ----------
+
+def open_app(name: str) -> str:
+    """Open any installed app by its name, for example Spotify or WhatsApp."""
+    match = find_app(name)
+    if not match:
+        return f"I could not find an app called {name}."
+    launch(match)
+    time.sleep(3)  # let it load before anything is typed
+    return "Opened " + match
+
+
+def type_text(text: str) -> str:
+    """Put text where the cursor is. It does not press Enter."""
+    if not can_type():
+        return "I don't type into terminals. Click on another window first."
+    old = pyperclip.paste()
+    pyperclip.copy(text)
+    press(0x11, 0x56)  # Ctrl+V
+    time.sleep(0.5)
+    if old:
+        pyperclip.copy(old)
+    return "Typed."
+
+
+def search_web(query: str) -> str:
+    """Open a Google search in the browser."""
+    webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote_plus(query))
+    return "Search opened in the browser."
+
+
+def open_website(url: str) -> str:
+    """Open a website in the browser."""
+    if "://" not in url:
+        url = "https://" + url
+    if not url.startswith(("https://", "http://")):
+        return "Only web links are allowed."
+    webbrowser.open(url)
+    return "Opened " + url
+
+
+def get_status() -> str:
+    """Get the current time, date, battery, CPU and RAM usage."""
+    now = datetime.datetime.now().strftime("%A %d %B %Y, %I:%M %p")
+    battery = psutil.sensors_battery()
+    power = f"{battery.percent:.0f}%" if battery else "unknown"
+    return (f"{now}. Battery {power}. CPU {psutil.cpu_percent(0.5)}%. "
+            f"RAM {psutil.virtual_memory().percent}%.")
+
+
+def media_control(action: str) -> str:
+    """Control sound. action is one of: volume_up, volume_down, mute, play_pause."""
+    keys = {"volume_up": 0xAF, "volume_down": 0xAE, "mute": 0xAD, "play_pause": 0xB3}
+    key = keys.get(action)
+    if key is None:
+        return "Unknown action."
+    for _ in range(5 if action.startswith("volume") else 1):
+        press(key)
+    return "Done."
+
+
+def add_note(text: str) -> str:
+    """Save a note or reminder to the notes file."""
+    stamp = datetime.datetime.now().strftime("%d-%m %H:%M")
+    with NOTES.open("a", encoding="utf-8") as f:
+        f.write(f"[{stamp}] {text}\n")
+    return "Saved."
+
+
+def read_notes() -> str:
+    """Read the saved notes."""
+    if not NOTES.exists():
+        return "No notes yet."
+    return NOTES.read_text(encoding="utf-8")[-3000:]
+
+
+TOOLS = [open_app, type_text, search_web, open_website, get_status,
+         media_control, add_note, read_notes]
+
+SYSTEM = ("You are Jarvis, a voice assistant on a Windows laptop. Reply in one or "
+          "two short sentences of plain text, with no markdown. Use the tools to "
+          "act. When asked to write something, such as a prompt or an email, write "
+          "it well and put it in with type_text. You cannot press Enter: the user "
+          "says 'send'. Answer general questions yourself, and say when you are "
+          "not sure. For news or anything live, offer to search the web. If no "
+          "tool can do what is asked, say so. Never claim you did something "
+          "unless a tool confirmed it.")
+
+
+# ---------- the AI: a local model by default, Gemini with --gemini ----------
+
+def run_tool(name, arguments):
+    """Returns (worked, what to tell the user or the model)."""
+    tool = {f.__name__: f for f in TOOLS}.get(name)
+    if not tool:
+        return False, f"There is no tool called {name}."
+    try:
+        return True, tool(**arguments)
+    except Exception as e:
+        print("Tool error:", e)
+        return False, f"{name} failed."
+
+
+def local_model():
+    """Load the model in Ollama and return a function that answers one command."""
+    from ollama import Client
+    if "cloud" in LOCAL_MODEL:
+        sys.exit("Cloud models are not local. Pick another JARVIS_LOCAL_MODEL.")
+    client = Client(host=OLLAMA)
+    system = {"role": "system", "content": SYSTEM}
+    history = []
+
+    def chat(messages, **options):
+        return client.chat(model=LOCAL_MODEL, messages=messages, tools=TOOLS,
+                           think=False, keep_alive="30m",
+                           options={"num_ctx": 4096, **options}).message
+
+    print(f"Loading {LOCAL_MODEL}, this can take a minute...")
+    try:
+        chat([system, {"role": "user", "content": "hi"}], num_predict=1)
+    except Exception as e:
+        sys.exit(f"Local model not ready: {e}\n"
+                 f"Open Ollama, then run: ollama pull {LOCAL_MODEL}")
+
+    def ask(command):
+        # remember only the last few exchanges, so replies stay quick
+        starts = [i for i, m in enumerate(history) if m["role"] == "user"]
+        if len(starts) > 6:
+            del history[:starts[-6]]
+        turn = [{"role": "user", "content": command}]
+        for _ in range(4):
+            message = chat([system] + history + turn)
+            calls = message.tool_calls or []
+            if not calls:
+                reply = re.sub(r"<think>.*?</think>", "", message.content or "",
+                               flags=re.S).strip() or "Done."
+                break
+            turn.append(message.model_dump(exclude_none=True))
+            results = []
+            for call in calls:
+                name = call.function.name
+                worked, result = run_tool(name, call.function.arguments)
+                results.append((name, worked, result))
+                turn.append({"role": "tool", "tool_name": name, "content": result})
+            # say the result as it is, without waiting for the model again.
+            # open_app is different: there may be something to type next.
+            if all(worked and name != "open_app" for name, worked, _ in results):
+                reply = " ".join(result for _, _, result in results)
+                break
+        else:
+            reply = "I couldn't finish that."
+        history.extend(turn + [{"role": "assistant", "content": reply}])
+        return reply
+
+    return ask
+
+
+def gemini_model():
+    if not os.getenv("GEMINI_API_KEY"):
+        sys.exit("Set GEMINI_API_KEY first.")
+    from google import genai
+    from google.genai import types
+    client = genai.Client()
+    config = types.GenerateContentConfig(system_instruction=SYSTEM, tools=TOOLS)
+    chat = client.chats.create(model=MODEL, config=config)
+    return lambda command: chat.send_message(command).text or "Done."
+
+
+# ---------- notifications: read locally, never sent to the AI ----------
+
+def get_notifications(limit=30):
+    """Read what is in the Windows notification centre."""
+    folder = Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "Windows" / "Notifications"
+    with tempfile.TemporaryDirectory() as tmp:
+        for file in ("wpndatabase.db", "wpndatabase.db-wal"):
+            if (folder / file).exists():
+                shutil.copy(folder / file, tmp)
+        db = sqlite3.connect(Path(tmp) / "wpndatabase.db")
+        try:
+            rows = db.execute(
+                "SELECT h.PrimaryId, n.Payload FROM Notification n "
+                "JOIN NotificationHandler h ON n.HandlerId = h.RecordId "
+                "WHERE n.Type = 'toast' ORDER BY n.ArrivalTime DESC LIMIT ?",
+                (limit,)).fetchall()
+        finally:
+            db.close()
+
+    names = {app_id.lower(): name for name, app_id in APPS.items()}
+    items = []
+    for app_id, payload in rows:
+        try:
+            root = ET.fromstring(payload)
+        except ET.ParseError:
+            continue
+        text = ". ".join(t.text.strip() for t in root.iter("text")
+                         if t.text and t.text.strip())
+        if text:
+            short = app_id.split("!")[0].split("_")[0].split(".")[-1]
+            items.append((names.get(app_id.lower(), short), text))
+    return items
+
+
+def is_urgent(text):
+    return bool(URGENT.search(text)) or any(
+        re.search(rf"\b{re.escape(person)}\b", text, re.I) for person in VIP)
+
+
+def tell_notifications(urgent_only):
+    items = get_notifications()
+    if urgent_only:
+        items = [(app, text) for app, text in items if is_urgent(text)]
+    if not items:
+        return "Nothing looks urgent." if urgent_only else "No notifications."
+    lines = [f"{'Urgent' if urgent_only else 'Notifications'}: {len(items)}."]
+    for app, text in items[:5]:
+        if SECRET.search(text):
+            lines.append(f"A security code from {app}. I won't read it aloud.")
+        else:
+            lines.append(f"{app}: {text[:150]}.")
+    return " ".join(lines)
+
+
+def local_command(command):
+    """Things handled without any AI. Returns None if the model is needed."""
+    low = command.lower().strip(" .!?")
+    typed = re.match(r"\W*(?:please )?(?:type|dictate)\b[\s,:]*(.+)", command, re.I | re.S)
+    if typed:
+        return type_text(typed.group(1))
+    wanted = re.match(r"(?:please )?(?:open|launch) (?:the )?(.+?)(?: app)?$", low)
+    if wanted:
+        app = find_app(wanted.group(1))
+        if app:   # no AI needed, so it opens at once
+            launch(app)
+            return "Opening " + app
+    if low in ("send", "send it", "press enter", "submit"):
+        return send()
+    if re.search(r"\banything (urgent|important)\b", low):
+        return tell_notifications(True)
+    if (re.search(r"\bnotifications?\b", low)
+            and re.search(r"\b(read|check|any|my|urgent|important)\b", low)):
+        return tell_notifications("urgent" in low or "important" in low)
+    return None
+
+
+# ---------- voice ----------
+
+def record_phrase(np, sd, threshold):
+    """Wait for speech, then record until 1.5 seconds of silence."""
+    block = RATE // 10
+    before, frames, quiet = [], [], 0
+    with sd.InputStream(samplerate=RATE, channels=1, dtype="float32") as stream:
+        while True:
+            data = stream.read(block)[0][:, 0].copy()
+            loud = np.sqrt(np.mean(data ** 2)) > threshold
+            if not frames:
+                before = (before + [data])[-4:]
+                if loud:
+                    frames = before[:]
+                continue
+            frames.append(data)
+            quiet = 0 if loud else quiet + 1
+            if quiet >= 15 or len(frames) >= 300:
+                return np.concatenate(frames)
+
+
+def voice_commands(say):
+    import numpy as np
+    import sounddevice as sd
+    from faster_whisper import WhisperModel
+
+    print("Loading speech model (first run downloads it)...")
+    settings = {"device": "cpu", "compute_type": "int8"}
+    try:   # use the saved copy, without going online
+        whisper = WhisperModel(SPEECH_MODEL, local_files_only=True, **settings)
+    except Exception:
+        whisper = WhisperModel(SPEECH_MODEL, **settings)
+
+    print("Stay quiet for 2 seconds, measuring room noise...")
+    noise = sd.rec(RATE * 2, samplerate=RATE, channels=1, dtype="float32")
+    sd.wait()
+    threshold = max(0.01, float(np.sqrt(np.mean(noise ** 2))) * 3)
+
+    say("Jarvis online.")
+    awake = False
+    while True:
+        audio = record_phrase(np, sd, threshold)
+        segments, _ = whisper.transcribe(audio, language="en", vad_filter=True,
+                                         initial_prompt="Jarvis,")
+        text = " ".join(s.text.strip() for s in segments).strip()
+        if not text:
+            continue
+
+        if awake:
+            awake = False
+            yield text
+            continue
+
+        for word in WAKE_WORDS:
+            at = text.lower().find(word)
+            if at >= 0:
+                command = text[at + len(word):].lstrip(" ,.!?").strip()
+                if command:
+                    yield command
+                else:
+                    say("Yes?")
+                    awake = True
+                break
+
+
+def typed_commands():
+    while True:
+        text = input("You: ").strip()
+        if text:
+            yield text
+
+
+# ---------- main ----------
+
+def main():
+    APPS.update(load_apps())
+    print(f"Found {len(APPS)} apps.")
+
+    voice = None
+    if not TEXT_MODE:
+        import win32com.client
+        voice = win32com.client.Dispatch("SAPI.SpVoice")
+
+    def say(message):
+        print("Jarvis:", message)
+        if voice:
+            voice.Speak(message)
+
+    ask = gemini_model() if USE_GEMINI else local_model()
+
+    commands = typed_commands() if TEXT_MODE else voice_commands(say)
+    try:
+        for command in commands:
+            if not TEXT_MODE:
+                print("You:", command)
+            if command.lower().strip(" .!") in ("exit", "quit", "shut down", "goodbye"):
+                say("Goodbye.")
+                break
+            try:
+                reply = local_command(command)
+                if reply is None:
+                    start = time.time()
+                    reply = ask(command)
+                    print(f"({time.time() - start:.1f} s)")
+                say(reply)
+            except Exception as e:
+                print("Error:", e)
+                if not USE_GEMINI:
+                    say("The local model is not responding. Is Ollama running?")
+                elif "503" in str(e) or "429" in str(e):
+                    say("Gemini is busy or out of free requests. Try again in a minute.")
+                else:
+                    say("Something went wrong. Check the terminal.")
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
