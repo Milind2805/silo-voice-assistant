@@ -1,3 +1,4 @@
+import collections
 import ctypes
 import datetime
 import difflib
@@ -10,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -26,13 +28,19 @@ MODEL = os.getenv("SILO_MODEL", "gemini-3.5-flash-lite")
 LOCAL_MODEL = os.getenv("SILO_LOCAL_MODEL", "qwen3.5:4b")
 OLLAMA = "http://127.0.0.1:11434"    
 SPEECH_MODEL = os.getenv("SILO_WHISPER", "base.en")  
-WAKE_WORDS = ("silo", "sylo", "sileo")   
+# "Silo" and the ways the speech model tends to spell it
+WAKE_WORDS = ("silo", "sylo", "sileo", "cielo", "shilo", "shiloh", "selo", "seelo",
+              "sealo", "cilo", "zylo", "xylo", "psylo")
 NOTES = Path.home() / "silo_notes.txt"
 RATE = 16000
 TEXT_MODE = "--text" in sys.argv
 BACKGROUND = "--background" in sys.argv   # started with Windows, no window
 LOG = Path.home() / "silo_log.txt"
-WAKE = re.compile(r"\W*(?:(?:hey|hi|ok|okay)\W+)?(?:" + "|".join(WAKE_WORDS) + r")\b", re.I)
+AWAY = "--away" in sys.argv   # keep working while the screen is locked
+AWAY_FILE = Path.home() / "silo_away.txt"
+# at the start of what was said, or of a new sentence in it
+WAKE = re.compile(r"(?:^|[.!?,;:])\W*(?:(?:hey|hi|hello|ok|okay|so|um|uh)\W+)*(?:"
+                  + "|".join(WAKE_WORDS) + r")\b", re.I)
 
 # other ways you might say an app's name
 ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code",
@@ -231,7 +239,7 @@ def local_model():
     from ollama import Client
     if "cloud" in LOCAL_MODEL:
         sys.exit("Cloud models are not local. Pick another SILO_LOCAL_MODEL.")
-    client = Client(host=OLLAMA)
+    client = Client(host=OLLAMA, timeout=300)
     system = {"role": "system", "content": SYSTEM}
     history = []
 
@@ -372,6 +380,27 @@ def do_sum(command):
     return f"{first} {sign} {second} is {result}."
 
 
+def quick_status(low):
+    """Battery, time and date, without any AI."""
+    asked = re.fullmatch(r"how much battery(?: is)?(?: left)?|(?:(?:what(?:'s| is)?|tell me|check) )?"
+                         r"(?:(?:the|my|today's) )?(battery|time|date)"
+                         r"(?: (?:level|percentage|now|today|is it(?: now)?))?", low)
+    if asked:   
+        what = asked.group(1) or "battery"
+        now = datetime.datetime.now()
+        if what == "time":
+            return now.strftime("It's %I:%M %p.")
+        if what == "date":
+            return now.strftime("Today is %A, %d %B %Y.")
+        battery = psutil.sensors_battery()
+        return f"Battery {battery.percent:.0f}%." if battery else "I can't read the battery."
+    return None
+
+
+NOTE = re.compile(r"\W*(?:please )?(?:remember (?:that|to)|note that|make a note(?: that| to| of)?)"
+                  r"\b[\s,:]*(.+)", re.I | re.S)
+
+
 def local_command(command):
     """Things handled without any AI. Returns None if the model is needed."""
     low = command.lower().strip(" .!?")
@@ -386,25 +415,15 @@ def local_command(command):
             if name in APPS:   # exact names only, so "I live in Bhopal" stays whole
                 return type_in_app(where.group(1), name)
         return type_text(text)
-    note = re.match(r"\W*(?:please )?(?:remember (?:that|to)|note that|make a note(?: that| to| of)?)"
-                    r"\b[\s,:]*(.+)", command, re.I | re.S)
+    note = NOTE.match(command)
     if note:   
         return add_note(note.group(1).rstrip(" ."))
     total = do_sum(command)
     if total:
         return total
-    asked = re.fullmatch(r"how much battery(?: is)?(?: left)?|(?:(?:what(?:'s| is)?|tell me|check) )?"
-                         r"(?:(?:the|my|today's) )?(battery|time|date)"
-                         r"(?: (?:level|percentage|now|today|is it(?: now)?))?", low)
-    if asked:   
-        what = asked.group(1) or "battery"
-        now = datetime.datetime.now()
-        if what == "time":
-            return now.strftime("It's %I:%M %p.")
-        if what == "date":
-            return now.strftime("Today is %A, %d %B %Y.")
-        battery = psutil.sensors_battery()
-        return f"Battery {battery.percent:.0f}%." if battery else "I can't read the battery."
+    status = quick_status(low)
+    if status:
+        return status
     wanted = re.match(r"(?:please )?(?:open|launch) (?:the )?(.+?)(?: app)?$", low)
     if wanted:
         app = find_app(wanted.group(1))
@@ -419,6 +438,97 @@ def local_command(command):
             and re.search(r"\b(read|check|any|my|urgent|important)\b", low)):
         return tell_notifications("urgent" in low or "important" in low)
     return None
+
+
+# ---------- away mode: what Silo does while the screen is locked ----------
+
+# These need the screen or show something private, so they wait for you.
+LATER = re.compile(r"^\W*(?:(?:please|can you|could you) )*(?:open|launch|start|close|type|dictate|play|"
+                   r"pause|mute|volume|turn|read|show|check|send|submit|press|search|google|"
+                   r"exit|quit|shut down|catch me up|what did i miss)\b"
+                   r"|\b(?:my|any|new)\b.*\b(?:notifications?|notes|messages?|emails?)\b"
+                   r"|\banything (?:urgent|important)\b", re.I)
+AWAY_SYSTEM = ("Write a complete, clear answer in plain text, without markdown. The user "
+               "will read it later. You can't open apps, browse or look anything up, so "
+               "say so if the request needs that.")
+away_items = []   # (kind, text) since the screen was locked
+
+
+def away_answer(question):
+    """No tools and no earlier conversation: anyone may be asking."""
+    if USE_GEMINI:
+        from google import genai
+        from google.genai import types
+        config = types.GenerateContentConfig(system_instruction=AWAY_SYSTEM)
+        return genai.Client().models.generate_content(
+            model=MODEL, contents=question, config=config).text or "No answer."
+    from ollama import Client
+    reply = Client(host=OLLAMA, timeout=900).chat(
+        model=LOCAL_MODEL, think=False, keep_alive="5m",
+        options={"num_ctx": 4096, "num_predict": 1500},
+        messages=[{"role": "system", "content": AWAY_SYSTEM},
+                  {"role": "user", "content": question}]).message.content or ""
+    return re.sub(r"<think>.*?</think>", "", reply, flags=re.S).strip() or "No answer."
+
+
+def save_away(kind, command, result=""):
+    away_items.append((kind, command))
+    with AWAY_FILE.open("a", encoding="utf-8") as file:
+        file.write(f"[{datetime.datetime.now():%d-%m %H:%M}] {kind}: {command}\n")
+        if result:
+            file.write(result + "\n")
+        file.write("\n")
+
+
+def away_command(command, say):
+    """Only answers questions and takes notes. Nothing private is said aloud."""
+    note = NOTE.match(command)
+    if note:
+        add_note(note.group(1).rstrip(" ."))
+        save_away("NOTED", note.group(1))
+        return "Noted."
+    if LATER.search(command):
+        save_away("WAITING FOR YOU", command)
+        return "That needs you to sign in. I've put it on your list."
+    quick = do_sum(command) or quick_status(command.lower().strip(" .!?"))
+    if quick:
+        return quick
+    say("Okay, working on it.")
+    try:
+        answer = away_answer(command)
+    except Exception as e:
+        print("Error:", e)
+        save_away("COULD NOT FINISH", command, str(e))
+        return "I couldn't finish that. It's on your list."
+    save_away("DONE", command, answer)
+    return "Done. It's ready for when you sign in."
+
+
+def catch_up():
+    if not AWAY_FILE.exists():
+        return "Nothing to catch up on."
+    try:
+        os.startfile(AWAY_FILE)
+    except OSError as e:
+        print("Error:", e)
+        return f"I couldn't open the list. It's {AWAY_FILE.name} in your user folder."
+    done = sum(kind in ("DONE", "NOTED") for kind, _ in away_items)
+    left = len(away_items) - done
+    away_items.clear()
+    if not done and not left:
+        return "Nothing new. Here is the earlier list."
+    return (f"Welcome back. {done} finished" + (f", {left} need you" if left else "")
+            + ". The list is open.")
+
+
+def keep_awake():
+    """Stop Windows from sleeping by itself, but only on the charger."""
+    while True:
+        battery = psutil.sensors_battery()
+        plugged = battery is None or battery.power_plugged
+        ctypes.windll.kernel32.SetThreadExecutionState(
+            ctypes.c_uint(0x80000001 if plugged else 0x80000000))
+        time.sleep(30)
 
 
 # ---------- what the orb may show ----------
@@ -436,26 +546,78 @@ def on_screen(text):
 
 # ---------- voice ----------
 
-def record_phrase(np, sd, threshold, deadline=None):
+class MicRefresh(Exception):
+    """The mic should be reopened: long idle, laptop slept, or no real sound."""
+
+
+mic_beats = 0        # goes up with every piece of sound received
+listening = False
+
+
+def noise_limit(np, levels):
+    """Louder than this counts as speech. Follows the room as it changes."""
+    return min(0.06, max(0.01, float(np.percentile(levels, 20)) * 2.2))
+
+
+def record_phrase(np, sd, levels, deadline=None, stop=None):
     """Wait for speech, then record until 1.5 seconds of silence.
     Returns None if a deadline is given and nothing is said before it."""
+    global mic_beats, listening
     block = RATE // 10
-    before, frames, quiet = [], [], 0
-    with sd.InputStream(samplerate=RATE, channels=1, dtype="float32") as stream:
-        while True:
-            data = stream.read(block)[0][:, 0].copy()
-            loud = np.sqrt(np.mean(data ** 2)) > threshold
-            if not frames:
-                before = (before + [data])[-4:]
-                if loud:
-                    frames = before[:]
-                elif deadline and time.monotonic() > deadline:
-                    return None
-                continue
-            frames.append(data)
-            quiet = 0 if loud else quiet + 1
-            if quiet >= 15 or len(frames) >= 300:
-                return np.concatenate(frames)
+    before, frames, quiet, voiced = [], [], 0, 0
+    waited, silent, last = 0, 0, time.time()
+    listening = True
+    try:
+        with sd.InputStream(samplerate=RATE, channels=1, dtype="float32") as stream:
+            while True:
+                data = stream.read(block)[0][:, 0].copy()
+                mic_beats += 1
+                now = time.time()
+                if now - last > 5:
+                    raise MicRefresh("the laptop was asleep")
+                last = now
+                level = float(np.sqrt(np.mean(data ** 2)))
+                loud = level > noise_limit(np, levels)
+                levels.append(level)
+                if not frames:
+                    before = (before + [data])[-4:]
+                    waited += 1
+                    silent = 0 if data.any() else silent + 1
+                    if loud:
+                        frames, voiced = before[:], 1
+                    elif deadline:
+                        if time.monotonic() > deadline:
+                            return None
+                    elif stop and stop():
+                        return None
+                    elif silent >= 300:
+                        raise MicRefresh("no sound for 30 seconds")
+                    elif waited >= 3000:
+                        raise MicRefresh("5 minutes idle")
+                    continue
+                frames.append(data)
+                voiced += loud
+                quiet = 0 if loud else quiet + 1
+                if quiet >= 15 and voiced < 3:   # a click or a key press
+                    before, frames, quiet = [], [], 0
+                elif quiet >= 15 or len(frames) >= 300:
+                    return np.concatenate(frames)
+    finally:
+        listening = False
+
+
+def watchdog():
+    """If the mic freezes completely, start Silo again."""
+    seen, stuck = -1, 0
+    while True:
+        time.sleep(5)
+        stuck = stuck + 1 if listening and mic_beats == seen else 0
+        seen = mic_beats
+        if stuck >= 4:
+            print(f"{datetime.datetime.now():%H:%M} Mic frozen, restarting Silo.")
+            args = [a for a in sys.argv if a != "--restarted"] + ["--restarted"]
+            subprocess.Popen([sys.executable] + args)
+            os._exit(1)
 
 
 def screen_locked():
@@ -487,7 +649,7 @@ def voice_commands(say):
     from faster_whisper import WhisperModel
 
     print("Loading speech model (first run downloads it)...")
-    settings = {"device": "cpu", "compute_type": "int8"}
+    settings = {"device": "cpu", "compute_type": "int8", "cpu_threads": 4}
     try:   # use the saved copy, without going online
         whisper = WhisperModel(SPEECH_MODEL, local_files_only=True, **settings)
     except Exception:
@@ -501,38 +663,66 @@ def voice_commands(say):
             break
         except sd.PortAudioError as e:
             restart_audio(sd, e)
-    threshold = max(0.01, float(np.sqrt(np.mean(noise ** 2))) * 3)
-    print(f"Mic threshold: {threshold:.3f}")
+    levels = collections.deque(maxlen=300)   # the last 30 seconds
+    for i in range(20):
+        part = noise[i * RATE // 10:(i + 1) * RATE // 10]
+        levels.append(float(np.sqrt(np.mean(part ** 2))))
+    print(f"Mic threshold: {noise_limit(np, levels):.3f}")
+    clips, heard, busy = 0, 0, 0.0
 
-    say("Silo online.")
+    if "--restarted" not in sys.argv:
+        say("Silo online.")
     awake = False
     deadline = None
+
+    def back():   # signed in again, with something to report
+        return bool(away_items) and not screen_locked()
+
     while True:
         try:
-            audio = record_phrase(np, sd, threshold, deadline if awake else None)
+            audio = record_phrase(np, sd, levels, deadline if awake else None, back)
+        except MicRefresh as e:
+            if BACKGROUND:   # numbers only, never what was said
+                print(f"{datetime.datetime.now():%H:%M} Mic reopened ({e}). Level "
+                      f"{levels[-1]:.4f}, threshold {noise_limit(np, levels):.3f}, "
+                      f"{clips} sounds checked in {busy:.0f} s, {heard} had words.")
+            awake = False
+            sd._terminate()
+            sd._initialize()
+            continue
         except sd.PortAudioError as e:
             restart_audio(sd, e)
             continue
         if audio is None:   # said "Silo" but nothing after it
             awake = False
             ORB.hide()
+            if back():
+                yield "catch me up"
             continue
-        if screen_locked():
+        if screen_locked() and not AWAY:
             awake = False
             ORB.hide()
             continue
+        # one try only: retries on music and noise are what eat the battery
+        start = time.time()
         segments, _ = whisper.transcribe(audio, language="en", vad_filter=True,
+                                         temperature=0, condition_on_previous_text=False,
                                          initial_prompt="Silo,")
         text = " ".join(s.text.strip() for s in segments).strip()
+        clips += 1
+        busy += time.time() - start
+        if not BACKGROUND:   # only in your own terminal, never in the log
+            print(f"Heard: {text or '(no words)'}   [threshold {noise_limit(np, levels):.3f}]")
         if not text:
             continue
+        heard += 1
 
         if awake:
             awake = False
             yield text
             continue
 
-        found = WAKE.match(text)   # only at the start, so passing talk is ignored
+        found = WAKE.search(text)
         if found:
             command = text[found.end():].lstrip(" ,.!?").strip()
             if command:
@@ -568,10 +758,15 @@ def main():
     global ORB
     if not TEXT_MODE:
         lock = only_one()
+        for _ in range(10 if "--restarted" in sys.argv else 0):
+            if lock:
+                break
+            time.sleep(1)   # the old copy is still closing
+            lock = only_one()
         if not lock:
             sys.exit("Silo is already running. Say 'Silo, shut down' first.")
     if BACKGROUND:   # there is no window, so errors go to a file
-        sys.stdout = sys.stderr = LOG.open("w", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = LOG.open("a" if "--restarted" in sys.argv else "w", encoding="utf-8", buffering=1)
     APPS.update(load_apps())
     print(f"Found {len(APPS)} apps.")
 
@@ -579,6 +774,11 @@ def main():
     if not TEXT_MODE:
         import win32com.client
         voice = win32com.client.Dispatch("SAPI.SpVoice")
+
+    if BACKGROUND:
+        threading.Thread(target=watchdog, daemon=True).start()
+    if AWAY and not TEXT_MODE:
+        threading.Thread(target=keep_awake, daemon=True).start()
 
     ORB = Orb(enabled="--no-orb" not in sys.argv)
 
@@ -599,9 +799,15 @@ def main():
         for command in commands:
             if not TEXT_MODE and not BACKGROUND:
                 print("You:", command)
-            word = command.lower().strip(" .!")
+            word = command.lower().strip(" .!?")
             if word == "goodbye" and BACKGROUND:
                 say("Goodbye.")   # keeps listening for its name
+                continue
+            if AWAY and not TEXT_MODE and screen_locked():
+                say(away_command(command, say))
+                continue
+            if word in ("catch me up", "what did i miss"):
+                say(catch_up())
                 continue
             if word in ("exit", "quit", "shut down", "goodbye"):
                 say("Goodbye.")

@@ -33,6 +33,18 @@ To stop it starting with Windows:
 
     Remove-Item "$([Environment]::GetFolderPath('Startup'))\Silo.lnk"
 
+## Away mode
+Add `--away` to the shortcut to let Silo work while the screen is locked:
+
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Startup'))\Silo.lnk")
+    $s.Arguments = "silo.py --background --away"
+    $s.Save()
+
+On the charger it stops Windows from sleeping by itself; the screen still turns
+off. While locked, Silo only answers questions and takes notes. Anything else
+goes on a list. When you sign in it opens the list (`silo_away.txt`), or say
+"Silo, catch me up". It can't work after you choose Sleep or close the lid.
+
 ## Gemini
 To use Gemini for this run:
 
