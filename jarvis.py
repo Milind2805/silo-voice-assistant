@@ -341,6 +341,32 @@ def tell_notifications(urgent_only):
     return " ".join(lines)
 
 
+def do_sum(command):
+    """Two-number sums, which small models often get wrong. None if not one."""
+    number = r"(-?\d+(?:\.\d+)?)"
+    found = re.fullmatch(
+        r"(?:(?:what(?:'s| is)|calculate) )?" + number +
+        r" ?(plus|\+|minus|-|times|multiplied by|into|x|\*|×|divided by|/|÷) ?" + number,
+        re.sub(r"(?<=\d),(?=\d{3})", "", command.lower().strip(" .!?=")))
+    if not found:
+        return None
+    first, sign, second = found.groups()
+    a, b = (float(n) if "." in n else int(n) for n in (first, second))
+    if sign in ("plus", "+"):
+        result = a + b
+    elif sign in ("minus", "-"):
+        result = a - b
+    elif sign in ("divided by", "/", "÷"):
+        if b == 0:
+            return "You can't divide by zero."
+        result = a / b
+    else:
+        result = a * b
+    if isinstance(result, float):
+        result = f"{result:.10g}"
+    return f"{first} {sign} {second} is {result}."
+
+
 def local_command(command):
     """Things handled without any AI. Returns None if the model is needed."""
     low = command.lower().strip(" .!?")
@@ -355,6 +381,9 @@ def local_command(command):
             if name in APPS:   # exact names only, so "I live in Bhopal" stays whole
                 return type_in_app(where.group(1), name)
         return type_text(text)
+    total = do_sum(command)
+    if total:
+        return total
     asked = re.fullmatch(r"how much battery(?: is)?(?: left)?|(?:(?:what(?:'s| is)?|tell me|check) )?"
                          r"(?:(?:the|my|today's) )?(battery|time|date)"
                          r"(?: (?:level|percentage|now|today|is it(?: now)?))?", low)
