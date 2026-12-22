@@ -8,17 +8,17 @@ Install Ollama, then:
     ollama pull qwen3.5:4b
     py -3.12 -m venv .venv
     .\.venv\Scripts\python -m pip install -r requirements.txt
-    .\.venv\Scripts\python jarvis.py
+    .\.venv\Scripts\python silo.py
 
-Say "Jarvis, open calculator". Add --text to type instead.
+Say "Silo, open calculator". Add --text to type instead.
 
-An animated orb shows in the bottom-right corner while Jarvis is listening,
+An animated orb shows in the bottom-right corner while Silo is listening,
 thinking or speaking. Add --no-orb to turn it off.
 
 To use Gemini for this run:
 
     $env:GEMINI_API_KEY="your-key"
-    .\.venv\Scripts\python jarvis.py --gemini
+    .\.venv\Scripts\python silo.py --gemini
 
 ## Offline model results
 `python test_model.py` sends 15 sample commands to the model without running
