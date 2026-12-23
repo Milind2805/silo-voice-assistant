@@ -30,7 +30,8 @@ OLLAMA = "http://127.0.0.1:11434"
 SPEECH_MODEL = os.getenv("SILO_WHISPER", "base.en")  
 # "Silo" and the ways the speech model tends to spell it
 WAKE_WORDS = ("silo", "sylo", "sileo", "cielo", "shilo", "shiloh", "selo", "seelo",
-              "sealo", "cilo", "zylo", "xylo", "psylo")
+              "sealo", "cilo", "zylo", "xylo", "psylo", "tylo", "thylo", "thalo", "fylo",
+              "aylo", "asylo", "asyla", "haysylo", "zyla", "see low", "c low", "c-lo", "z-lo", "d-lo")
 NOTES = Path.home() / "silo_notes.txt"
 RATE = 16000
 TEXT_MODE = "--text" in sys.argv
@@ -38,9 +39,9 @@ BACKGROUND = "--background" in sys.argv   # started with Windows, no window
 LOG = Path.home() / "silo_log.txt"
 AWAY = "--away" in sys.argv   # keep working while the screen is locked
 AWAY_FILE = Path.home() / "silo_away.txt"
-# at the start of what was said, or of a new sentence in it
-WAKE = re.compile(r"(?:^|[.!?,;:])\W*(?:(?:hey|hi|hello|ok|okay|so|um|uh)\W+)*(?:"
-                  + "|".join(WAKE_WORDS) + r")\b", re.I)
+# after "hey", anything close will do: Salo, Salah, Solo, Siles
+WAKE = re.compile(r"\b(?:he|hey|his|hi|hello|ok|okay)\W+[sz][aeiouy]{1,2}l\w{0,3}\b"
+                  r"|\b(?:" + "|".join(WAKE_WORDS) + r")\b", re.I)
 
 # other ways you might say an app's name
 ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code",
@@ -560,11 +561,12 @@ def noise_limit(np, levels):
 
 
 def record_phrase(np, sd, levels, deadline=None, stop=None):
-    """Wait for speech, then record until 1.5 seconds of silence.
+    """Wait for speech, then record until a second of silence.
+    Sound much quieter than the speaker counts as silence.
     Returns None if a deadline is given and nothing is said before it."""
     global mic_beats, listening
     block = RATE // 10
-    before, frames, quiet, voiced = [], [], 0, 0
+    before, frames, quiet, voiced, peak = [], [], 0, 0, 0
     waited, silent, last = 0, 0, time.time()
     listening = True
     try:
@@ -584,7 +586,7 @@ def record_phrase(np, sd, levels, deadline=None, stop=None):
                     waited += 1
                     silent = 0 if data.any() else silent + 1
                     if loud:
-                        frames, voiced = before[:], 1
+                        frames, voiced, peak = before[:], 1, level
                     elif deadline:
                         if time.monotonic() > deadline:
                             return None
@@ -596,11 +598,13 @@ def record_phrase(np, sd, levels, deadline=None, stop=None):
                         raise MicRefresh("5 minutes idle")
                     continue
                 frames.append(data)
+                peak = max(peak, level)
+                loud = loud and level > 0.3 * peak
                 voiced += loud
                 quiet = 0 if loud else quiet + 1
-                if quiet >= 15 and voiced < 3:   # a click or a key press
+                if quiet >= 10 and voiced < 3:   # a click or a key press
                     before, frames, quiet = [], [], 0
-                elif quiet >= 15 or len(frames) >= 300:
+                elif quiet >= 10 or len(frames) >= 120:
                     return np.concatenate(frames)
     finally:
         listening = False
@@ -707,8 +711,11 @@ def voice_commands(say):
         start = time.time()
         segments, _ = whisper.transcribe(audio, language="en", vad_filter=True,
                                          temperature=0, condition_on_previous_text=False,
-                                         initial_prompt="Silo,")
-        text = " ".join(s.text.strip() for s in segments).strip()
+                                         no_repeat_ngram_size=3,
+                                         initial_prompt="Hey Silo.")
+        text = " ".join(s.text.strip() for s in segments
+                        if s.compression_ratio < 2.4 and s.avg_logprob > -1.2
+                        ).strip()   # drop looping text and wild guesses
         clips += 1
         busy += time.time() - start
         if not BACKGROUND:   # only in your own terminal, never in the log
@@ -725,6 +732,10 @@ def voice_commands(say):
         found = WAKE.search(text)
         if found:
             command = text[found.end():].lstrip(" ,.!?").strip()
+            again = WAKE.match(command)
+            while again:   # "Silo, Silo, what time is it"
+                command = command[again.end():].lstrip(" ,.!?").strip()
+                again = WAKE.match(command)
             if command:
                 yield command
             else:
