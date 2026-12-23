@@ -42,8 +42,9 @@ Add `--away` to the shortcut to let Silo work while the screen is locked:
 
 On the charger it stops Windows from sleeping by itself; the screen still turns
 off. While locked, Silo only answers questions and takes notes. Anything else
-goes on a list. When you sign in it opens the list (`silo_away.txt`), or say
-"Silo, catch me up". It can't work after you choose Sleep or close the lid.
+goes on a list. When you unlock it says "Welcome back", reads out your notes and
+what is waiting, and opens the list (`silo_away.txt`). "Silo, catch me up" opens
+the list again. It can't work after you choose Sleep or close the lid.
 
 ## Gemini
 To use Gemini for this run:

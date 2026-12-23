@@ -398,8 +398,8 @@ def quick_status(low):
     return None
 
 
-NOTE = re.compile(r"\W*(?:please )?(?:remember (?:that|to)|note that|make a note(?: that| to| of)?)"
-                  r"\b[\s,:]*(.+)", re.I | re.S)
+NOTE = re.compile(r"\W*(?:please )?(?:remember (?:that|to)|note that|(?:make|take|add) (?:a )?note(?: that| to| of)?)"
+                  r"\b[\s,:.]*(\w.*)", re.I | re.S)
 
 
 def local_command(command):
@@ -505,21 +505,35 @@ def away_command(command, say):
     return "Done. It's ready for when you sign in."
 
 
+def few(items):
+    """Up to three, so it doesn't talk for a minute."""
+    text = "; ".join(item.strip(" .") for item in items[:3])
+    return text + (f"; and {len(items) - 3} more" if len(items) > 3 else "")
+
+
 def catch_up():
     if not AWAY_FILE.exists():
         return "Nothing to catch up on."
+    notes = [text for kind, text in away_items if kind == "NOTED"]
+    answers = [text for kind, text in away_items if kind == "DONE"]
+    left = [text for kind, text in away_items if kind not in ("NOTED", "DONE")]
+    away_items.clear()
     try:
         os.startfile(AWAY_FILE)
+        end = " The list is open."
     except OSError as e:
         print("Error:", e)
-        return f"I couldn't open the list. It's {AWAY_FILE.name} in your user folder."
-    done = sum(kind in ("DONE", "NOTED") for kind, _ in away_items)
-    left = len(away_items) - done
-    away_items.clear()
-    if not done and not left:
-        return "Nothing new. Here is the earlier list."
-    return (f"Welcome back. {done} finished" + (f", {left} need you" if left else "")
-            + ". The list is open.")
+        end = f" I couldn't open the list. It's {AWAY_FILE.name} in your user folder."
+    if not (notes or answers or left):
+        return "Nothing new." + end
+    message = "Welcome back."
+    if notes:
+        message += f" You asked me to note: {few(notes)}."
+    if answers:
+        message += f" I answered: {few(answers)}."
+    if left:
+        message += f" Waiting for you: {few(left)}."
+    return message + end
 
 
 def keep_awake():
@@ -532,12 +546,26 @@ def keep_awake():
         time.sleep(30)
 
 
+def polite(message):
+    """Call the user sir once in every reply."""
+    short = re.match(r"(Yes|Noted|Done|Goodbye|Welcome back|Nothing new)([.?])", message)
+    if short:   # "Welcome back, sir. You asked me to..."
+        return f"{short.group(1)}, sir{short.group(2)}{message[short.end():]}"
+    text = message.rstrip()
+    if re.search(r"\bsir\W*$", text, re.I):
+        return text
+    body = text.rstrip(" .!?")
+    return f"{body}, sir{text[len(body):].strip() or '.'}"
+
+
 # ---------- what the orb may show ----------
 
 def on_screen(text):
     """Keep private text off the screen: someone may be watching."""
     if text.startswith(("Notifications:", "Urgent:")):
         return "Reading your notifications"
+    if text.startswith("Welcome back"):
+        return "Welcome back, sir"
     if text.startswith("["):
         return "Reading your notes"
     if re.match(r"\W*(please )?(type|dictate)\b", text, re.I):
@@ -678,9 +706,17 @@ def voice_commands(say):
         say("Silo online.")
     awake = False
     deadline = None
+    was_locked, checks = False, 0
 
-    def back():   # signed in again, with something to report
-        return bool(away_items) and not screen_locked()
+    def back():   # signed in again? looks about once a second
+        nonlocal was_locked, checks
+        checks += 1
+        if not AWAY or checks % 10:
+            return False
+        if screen_locked():
+            was_locked = True
+            return False
+        return was_locked
 
     while True:
         try:
@@ -700,13 +736,16 @@ def voice_commands(say):
         if audio is None:   # said "Silo" but nothing after it
             awake = False
             ORB.hide()
-            if back():
-                yield "catch me up"
+            if was_locked and not screen_locked():
+                was_locked = False
+                say(catch_up() if away_items else "Welcome back.")
             continue
-        if screen_locked() and not AWAY:
-            awake = False
-            ORB.hide()
-            continue
+        if screen_locked():
+            was_locked = AWAY
+            if not AWAY:
+                awake = False
+                ORB.hide()
+                continue
         # one try only: retries on music and noise are what eat the battery
         start = time.time()
         segments, _ = whisper.transcribe(audio, language="en", vad_filter=True,
@@ -794,6 +833,7 @@ def main():
     ORB = Orb(enabled="--no-orb" not in sys.argv)
 
     def say(message):
+        message = polite(message)
         if not BACKGROUND:   # what is said never goes into the log
             print("Silo:", message)
         if voice:
